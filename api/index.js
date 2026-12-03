@@ -179,12 +179,28 @@ app.post('/api/auth/register', async (req, res) => {
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
-    await sql`
+    const userResult = await sql`
       INSERT INTO users (email, password, name) 
       VALUES (${email}, ${hashedPassword}, ${name})
+      RETURNING id
     `;
 
-    await sendOtpEmail(email, name);
+    try {
+      await sendOtpEmail(email, name);
+    } catch (emailError) {
+      console.error('Failed to send registration OTP:', emailError);
+      try {
+        await sql`DELETE FROM users WHERE id = ${userResult.rows[0].id} AND verified_status = FALSE`;
+        await sql`DELETE FROM otp_codes WHERE email = ${email}`;
+      } catch (cleanupError) {
+        console.error('Failed to clean up registration after OTP send failure:', cleanupError);
+      }
+
+      return res.status(502).json({
+        success: false,
+        message: 'Registrasi gagal karena email OTP tidak dapat dikirim. Silakan coba kembali.'
+      });
+    }
 
     res.status(201).json({
       success: true,
