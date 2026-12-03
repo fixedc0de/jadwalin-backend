@@ -3,11 +3,14 @@ import { sql } from '@vercel/postgres';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import cors from 'cors';
+import { randomInt } from 'node:crypto';
+import { Resend } from 'resend';
 
 const app = express();
 
 // --- KONFIGURASI ---
 const JWT_SECRET = process.env.JWT_SECRET;
+const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 
 // Store untuk blacklist token (dalam produksi, gunakan Redis/database)
 const tokenBlacklist = new Set();
@@ -31,6 +34,16 @@ async function initDB() {
         name VARCHAR(255) NOT NULL,
         full_name VARCHAR(255),
         verified_status BOOLEAN DEFAULT FALSE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `;
+
+    await sql`
+      CREATE TABLE IF NOT EXISTS otp_codes (
+        id SERIAL PRIMARY KEY,
+        email VARCHAR(255) NOT NULL,
+        otp VARCHAR(6) NOT NULL,
+        expires_at TIMESTAMP NOT NULL,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
     `;
@@ -110,6 +123,48 @@ const authenticateToken = (req, res, next) => {
 
 // --- ROUTES ---
 
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function sendOtpEmail(email, name) {
+  if (!resend) {
+    throw new Error('RESEND_API_KEY is not configured.');
+  }
+
+  const otp = randomInt(100000, 1000000).toString();
+  const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+
+  await sql`DELETE FROM otp_codes WHERE email = ${email}`;
+  await sql`
+    INSERT INTO otp_codes (email, otp, expires_at)
+    VALUES (${email}, ${otp}, ${expiresAt.toISOString()})
+  `;
+
+  const { error } = await resend.emails.send({
+    from: 'Jadwalin App <onboarding@resend.dev>',
+    to: email,
+    subject: 'Kode Verifikasi OTP - Jadwalin',
+    html: `
+      <div style="font-family: sans-serif; padding: 20px;">
+        <h2>Halo ${escapeHtml(name || 'Pengguna Jadwalin')}!</h2>
+        <p>Kode verifikasi pendaftaran akun Jadwalin Anda adalah:</p>
+        <h1 style="color: #4F46E5; letter-spacing: 5px;">${otp}</h1>
+        <p>Kode ini berlaku selama <strong>5 menit</strong>. Jangan berikan kode ini kepada siapapun.</p>
+      </div>
+    `
+  });
+
+  if (error) {
+    throw new Error(`Failed to send OTP email: ${error.message}`);
+  }
+}
+
 // 1. Register
 app.post('/api/auth/register', async (req, res) => {
   try {
@@ -124,19 +179,98 @@ app.post('/api/auth/register', async (req, res) => {
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
-    const result = await sql`
+    await sql`
       INSERT INTO users (email, password, name) 
-      VALUES (${email}, ${hashedPassword}, ${name}) 
-      RETURNING id, email, name
+      VALUES (${email}, ${hashedPassword}, ${name})
     `;
 
-    const user = result.rows[0];
-    const token = jwt.sign({ id: user.id, email: user.email, name: user.name }, JWT_SECRET, { expiresIn: '7d' });
+    await sendOtpEmail(email, name);
 
-    res.status(201).json({ success: true, message: 'Registrasi berhasil', data: { user, token } });
+    res.status(201).json({
+      success: true,
+      message: 'Registrasi berhasil. Silakan cek email Anda untuk kode verifikasi OTP.',
+      email
+    });
   } catch (error) {
     console.error('Register error:', error);
-    res.status(500).json({ success: false, message: 'Server error.', error: error.message });
+    res.status(500).json({ success: false, message: 'Terjadi kesalahan pada server' });
+  }
+});
+
+// 2. Verify email OTP
+app.post('/api/auth/verify-otp', async (req, res) => {
+  try {
+    const { email, otp } = req.body;
+    if (!email || !otp) {
+      return res.status(400).json({ success: false, message: 'Email dan kode OTP wajib diisi' });
+    }
+
+    const result = await sql`
+      WITH consumed_otp AS (
+        DELETE FROM otp_codes
+        WHERE id = (
+          SELECT id FROM otp_codes
+          WHERE email = ${email} AND otp = ${otp} AND expires_at > NOW()
+          ORDER BY created_at DESC
+          LIMIT 1
+        )
+        RETURNING email
+      )
+      UPDATE users
+      SET verified_status = TRUE
+      FROM consumed_otp
+      WHERE users.email = consumed_otp.email
+      RETURNING users.id, users.email, users.name
+    `;
+
+    if (result.rows.length === 0) {
+      const userResult = await sql`SELECT id FROM users WHERE email = ${email}`;
+      if (userResult.rows.length === 0) {
+        return res.status(404).json({ success: false, message: 'User tidak ditemukan' });
+      }
+      return res.status(400).json({ success: false, message: 'Kode OTP salah atau telah kadaluarsa' });
+    }
+
+    const user = result.rows[0];
+    const token = jwt.sign(
+      { id: user.id, email: user.email, name: user.name },
+      JWT_SECRET,
+      { expiresIn: '7d' }
+    );
+
+    res.json({
+      success: true,
+      message: 'Verifikasi email berhasil',
+      token,
+      user
+    });
+  } catch (error) {
+    console.error('Verify OTP error:', error);
+    res.status(500).json({ success: false, message: 'Gagal memverifikasi OTP' });
+  }
+});
+
+// 3. Resend email OTP
+app.post('/api/auth/resend-otp', async (req, res) => {
+  try {
+    const { email } = req.body;
+    if (!email) {
+      return res.status(400).json({ success: false, message: 'Email wajib diisi' });
+    }
+
+    const userResult = await sql`SELECT name, verified_status FROM users WHERE email = ${email}`;
+    if (userResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Email tidak ditemukan' });
+    }
+    if (userResult.rows[0].verified_status) {
+      return res.status(400).json({ success: false, message: 'Email sudah terverifikasi' });
+    }
+
+    await sendOtpEmail(email, userResult.rows[0].name);
+    res.json({ success: true, message: 'Kode OTP baru telah dikirim ke email Anda' });
+  } catch (error) {
+    console.error('Resend OTP error:', error);
+    res.status(500).json({ success: false, message: 'Gagal mengirim ulang OTP' });
   }
 });
 
@@ -158,6 +292,10 @@ app.post('/api/auth/login', async (req, res) => {
 
     if (!validPassword) {
       return res.status(401).json({ success: false, message: 'Kredensial salah.' });
+    }
+
+    if (!user.verified_status) {
+      return res.status(403).json({ success: false, message: 'Email belum diverifikasi.' });
     }
 
     const token = jwt.sign({ id: user.id, email: user.email, name: user.name }, JWT_SECRET, { expiresIn: '7d' });
