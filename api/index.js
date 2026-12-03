@@ -4,13 +4,19 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import cors from 'cors';
 import { randomInt } from 'node:crypto';
-import { Resend } from 'resend';
+import nodemailer from 'nodemailer';
 
 const app = express();
 
 // --- KONFIGURASI ---
 const JWT_SECRET = process.env.JWT_SECRET;
-const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
+const transporter = nodemailer.createTransport({
+  service: 'gmail',
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS
+  }
+});
 
 // Store untuk blacklist token (dalam produksi, gunakan Redis/database)
 const tokenBlacklist = new Set();
@@ -133,8 +139,8 @@ function escapeHtml(value) {
 }
 
 async function sendOtpEmail(email, name) {
-  if (!resend) {
-    throw new Error('RESEND_API_KEY is not configured.');
+  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+    throw new Error('EMAIL_USER and EMAIL_PASS are not configured.');
   }
 
   const otp = randomInt(100000, 1000000).toString();
@@ -146,8 +152,8 @@ async function sendOtpEmail(email, name) {
     VALUES (${email}, ${otp}, ${expiresAt.toISOString()})
   `;
 
-  const { error } = await resend.emails.send({
-    from: 'Jadwalin App <onboarding@resend.dev>',
+  await transporter.sendMail({
+    from: `"Jadwalin App" <${process.env.EMAIL_USER}>`,
     to: email,
     subject: 'Kode Verifikasi OTP - Jadwalin',
     html: `
@@ -159,10 +165,6 @@ async function sendOtpEmail(email, name) {
       </div>
     `
   });
-
-  if (error) {
-    throw new Error(`Failed to send OTP email: ${error.message}`);
-  }
 }
 
 // 1. Register

@@ -12,7 +12,7 @@
     "cors": "^2.8.5",
     "express": "^4.18.2",
     "jsonwebtoken": "^9.0.2",
-    "resend": "^5.0.0"
+    "nodemailer": "^7.0.13"
   },
   "engines": {
     "node": ">=18.0.0"
