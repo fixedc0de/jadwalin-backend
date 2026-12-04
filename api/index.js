@@ -49,9 +49,15 @@ async function initDB() {
         id SERIAL PRIMARY KEY,
         email VARCHAR(255) NOT NULL,
         otp VARCHAR(6) NOT NULL,
+        purpose VARCHAR(30) NOT NULL DEFAULT 'verification',
         expires_at TIMESTAMP NOT NULL,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
+    `;
+
+    await sql`
+      ALTER TABLE otp_codes
+      ADD COLUMN IF NOT EXISTS purpose VARCHAR(30) NOT NULL DEFAULT 'verification'
     `;
 
     // Buat tabel jadwal dengan field is_active dan last_sync_timestamp
@@ -138,30 +144,33 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
-async function sendOtpEmail(email, name) {
+async function sendOtpEmail(email, name, purpose = 'verification') {
   if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
     throw new Error('EMAIL_USER and EMAIL_PASS are not configured.');
   }
 
   const otp = randomInt(100000, 1000000).toString();
   const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+  const isPasswordReset = purpose === 'password_reset';
 
-  await sql`DELETE FROM otp_codes WHERE email = ${email}`;
+  await sql`DELETE FROM otp_codes WHERE email = ${email} AND purpose = ${purpose}`;
   await sql`
-    INSERT INTO otp_codes (email, otp, expires_at)
-    VALUES (${email}, ${otp}, ${expiresAt.toISOString()})
+    INSERT INTO otp_codes (email, otp, purpose, expires_at)
+    VALUES (${email}, ${otp}, ${purpose}, ${expiresAt.toISOString()})
   `;
 
   await transporter.sendMail({
     from: `"Jadwalin App" <${process.env.EMAIL_USER}>`,
     to: email,
-    subject: 'Kode Verifikasi OTP - Jadwalin',
+    subject: isPasswordReset ? 'Kode Reset Password - Jadwalin' : 'Kode Verifikasi OTP - Jadwalin',
     html: `
       <div style="font-family: sans-serif; padding: 20px;">
-        <h2>Halo ${escapeHtml(name || 'Pengguna Jadwalin')}!</h2>
-        <p>Kode verifikasi pendaftaran akun Jadwalin Anda adalah:</p>
+        <h2>${isPasswordReset ? 'Reset Password Jadwalin' : `Halo ${escapeHtml(name || 'Pengguna Jadwalin')}!`}</h2>
+        <p>${isPasswordReset
+          ? `Kami menerima permintaan untuk mereset password akun Jadwalin Anda. Halo ${escapeHtml(name || 'Pengguna')}, kode OTP reset password Anda adalah:`
+          : 'Kode verifikasi pendaftaran akun Jadwalin Anda adalah:'}</p>
         <h1 style="color: #4F46E5; letter-spacing: 5px;">${otp}</h1>
-        <p>Kode ini berlaku selama <strong>5 menit</strong>. Jangan berikan kode ini kepada siapapun.</p>
+        <p>Kode ini berlaku selama <strong>5 menit</strong>. ${isPasswordReset ? 'Jika Anda tidak meminta reset password, abaikan email ini.' : 'Jangan berikan kode ini kepada siapapun.'}</p>
       </div>
     `
   });
@@ -228,7 +237,8 @@ app.post('/api/auth/verify-otp', async (req, res) => {
         DELETE FROM otp_codes
         WHERE id = (
           SELECT id FROM otp_codes
-          WHERE email = ${email} AND otp = ${otp} AND expires_at > NOW()
+          WHERE email = ${email} AND otp = ${otp}
+            AND purpose = 'verification' AND expires_at > NOW()
           ORDER BY created_at DESC
           LIMIT 1
         )
@@ -289,6 +299,76 @@ app.post('/api/auth/resend-otp', async (req, res) => {
   } catch (error) {
     console.error('Resend OTP error:', error);
     res.status(500).json({ success: false, message: 'Gagal mengirim ulang OTP' });
+  }
+});
+
+// 4. Request password reset OTP
+app.post('/api/auth/forgot-password', async (req, res) => {
+  try {
+    const { email } = req.body;
+    if (!email) {
+      return res.status(400).json({ success: false, message: 'Email wajib diisi' });
+    }
+
+    const userResult = await sql`SELECT name FROM users WHERE email = ${email}`;
+    if (userResult.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Email tidak ditemukan' });
+    }
+
+    await sendOtpEmail(email, userResult.rows[0].name, 'password_reset');
+    res.json({ success: true, message: 'Kode OTP reset password telah dikirim ke email Anda' });
+  } catch (error) {
+    console.error('Forgot password error:', error);
+    res.status(500).json({ success: false, message: 'Gagal mengirim kode reset password' });
+  }
+});
+
+// 5. Reset password with OTP
+app.post('/api/auth/reset-password', async (req, res) => {
+  try {
+    const { email, otp, newPassword } = req.body;
+    if (!email || !otp || !newPassword) {
+      return res.status(400).json({ success: false, message: 'Semua field wajib diisi' });
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 6) {
+      return res.status(400).json({ success: false, message: 'Password minimal 6 karakter' });
+    }
+    if (typeof otp !== 'string' || !/^\d{6}$/.test(otp)) {
+      return res.status(400).json({ success: false, message: 'Kode OTP salah atau telah kadaluarsa' });
+    }
+
+    const hashedPassword = await bcrypt.hash(newPassword, 10);
+    const result = await sql`
+      WITH consumed_otp AS (
+        DELETE FROM otp_codes
+        WHERE id = (
+          SELECT id FROM otp_codes
+          WHERE email = ${email} AND otp = ${otp}
+            AND purpose = 'password_reset' AND expires_at > NOW()
+          ORDER BY created_at DESC
+          LIMIT 1
+        )
+        RETURNING email
+      )
+      UPDATE users
+      SET password = ${hashedPassword}
+      FROM consumed_otp
+      WHERE users.email = consumed_otp.email
+      RETURNING users.id
+    `;
+
+    if (result.rows.length === 0) {
+      return res.status(400).json({ success: false, message: 'Kode OTP salah atau telah kadaluarsa' });
+    }
+
+    await sql`DELETE FROM otp_codes WHERE email = ${email} AND purpose = 'password_reset'`;
+    res.json({
+      success: true,
+      message: 'Password Anda berhasil diperbarui. Silakan login dengan password baru.'
+    });
+  } catch (error) {
+    console.error('Reset password error:', error);
+    res.status(500).json({ success: false, message: 'Gagal memperbarui password' });
   }
 });
 
